@@ -1,54 +1,35 @@
 <?php
-header("Access-Control-Allow-Origin: https://ws-simu.top");
-header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type");
+declare(strict_types=1);
 
-$imageUrl = $_GET['url'];
+require __DIR__ . '/src/ImageProxy.php';
+$config = require __DIR__ . '/config.php';
 
+header('Access-Control-Allow-Origin: ' . $config['allowed_origin']);
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type');
+header('Vary: Origin');
 
-$resizeWidth = 400;
-$resizeHeight = 599;
-
-function resizeImage($imageUrl, $resizeWidth, $resizeHeight) {
-if(exif_imagetype($imageUrl)== IMAGETYPE_JPEG) {
-    $image = imagecreatefromjpeg($imageUrl);
-    $originalWidth = imagesx($image);
-    $originalHeight = imagesy($image);
-}
-if(exif_imagetype($imageUrl)== IMAGETYPE_PNG) {
-    $image = imagecreatefrompng($imageUrl);
-    $originalWidth = imagesx($image);
-    $originalHeight = imagesy($image);
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(204);
+    exit;
 }
 
+try {
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET') throw new ProxyError(405, 'GET のみ対応しています');
+    $url = $_GET['url'] ?? null;
+    if (!is_string($url) || $url === '') throw new ProxyError(400, 'url パラメータが必要です');
 
-
-if($resizeHeight>$originalHeight){if($resizeHeight>$originalHeight){
-$resizeHeight=$originalHeight;
-$resizeWidth=$originalWidth;}}
-
-    $resizedImage = imagecreatetruecolor($resizeWidth, $resizeHeight);
-if($resizeWidth<$resizeHeight){
-    imagecopyresampled($resizedImage, $image, 0, 0, 0, 0, $resizeWidth, $resizeHeight, $originalWidth, $originalHeight);
-}else{
-$resizedImage = imagecreatetruecolor($resizeHeight, $resizeWidth);
-imagecopyresampled($resizedImage, imagerotate($image,90,0), 0, 0, 0, 0, $resizeHeight,$resizeWidth,$originalHeight,$originalWidth);
-
-
+    [$contentType, $body] = render_image(fetch_image($url, $config), $config);
+    header('Content-Type: ' . $contentType);
+    header('Cache-Control: public, max-age=86400');
+    header('X-Content-Type-Options: nosniff');
+    echo $body;
+} catch (ProxyError $e) {
+    http_response_code($e->status);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo $e->getMessage();
+} catch (Throwable $e) {
+    http_response_code(500);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo '内部エラー';
 }
-
-if(exif_imagetype($imageUrl)== IMAGETYPE_JPEG) {
-    header('Content-Type: image/jpeg');
-    imagejpeg($resizedImage);
-}
-if(exif_imagetype($imageUrl)== IMAGETYPE_PNG) {
-    header('Content-Type: image/png');
-    imagepng($resizedImage);
-}
-
-    imagedestroy($image);
-    imagedestroy($resizedImage);
-}
-
-resizeImage($imageUrl, $resizeWidth, $resizeHeight);
-?>
