@@ -19,7 +19,8 @@ function throws(callable $fn, int $status): bool
 $allow = ['images.example.com'];
 echo "validate_url\n";
 check('許可ホストの https は通る', validate_url('https://images.example.com/a.png', $allow) === null);
-check('大文字・末尾ドットも同一視', validate_url('https://IMAGES.example.com./a.png', $allow) === null);
+check('大文字は同一視', validate_url('https://IMAGES.example.com/a.png', $allow) === null);
+check('末尾ドットは拒否（ピン留め回避対策）', validate_url('https://images.example.com./a.png', $allow) !== null);
 check('既定は全拒否', validate_url('https://images.example.com/a.png', []) !== null);
 check('http は拒否', validate_url('http://images.example.com/a.png', $allow) !== null);
 check('file:// は拒否', validate_url('file:///etc/passwd', $allow) !== null);
@@ -30,13 +31,18 @@ check('userinfo 偽装は拒否', validate_url('https://images.example.com@evil.
 check('別ポートは拒否', validate_url('https://images.example.com:8443/a.png', $allow) !== null);
 
 echo "is_public_ip / resolve_public_ip\n";
-foreach (['127.0.0.1', '10.0.0.1', '192.168.1.1', '169.254.169.254', '::1', 'fc00::1', '0.0.0.0', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::7f00:1', '100.64.0.1', '100.127.255.255', 'not-an-ip'] as $ip) {
+foreach (['127.0.0.1', '10.0.0.1', '192.168.1.1', '169.254.169.254', '::1', 'fc00::1', '0.0.0.0', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::7f00:1', '100.64.0.1', '100.127.255.255', 'not-an-ip',
+    '::127.0.0.1', '::ffff:0:7f00:1', '2002:7f00:1::1', '2002:a00:1::1', '64:ff9b:1::7f00:1', '198.18.0.1', '224.0.0.1', '255.255.255.255',
+    'ff02::1', 'fec0::1', 'fe80::1', '2001:db8::1', '2001:0:4136:e378::1', '::'] as $ip) {
     check("{$ip} は非公開", !is_public_ip($ip));
 }
 check('8.8.8.8 は公開', is_public_ip('8.8.8.8'));
 check('100.128.0.1 は公開（CGNAT の範囲外）', is_public_ip('100.128.0.1'));
 check('::ffff:8.8.8.8 は公開', is_public_ip('::ffff:8.8.8.8'));
 check('2606:4700::1111 は公開', is_public_ip('2606:4700::1111'));
+check('2002:808:808::1（6to4 で 8.8.8.8）は公開', is_public_ip('2002:808:808::1'));
+check('64:ff9b::808:808（NAT64 で 8.8.8.8）は公開', is_public_ip('64:ff9b::808:808'));
+check('1.1.1.1 は公開', is_public_ip('1.1.1.1'));
 check('公開と非公開が混在したら拒否（リバインディング対策）', throws(fn() => resolve_public_ip('x', fn() => ['8.8.8.8', '127.0.0.1']), 403));
 check('解決できなければ 502', throws(fn() => resolve_public_ip('x', fn() => []), 502));
 check('公開アドレスのみなら先頭を返す', resolve_public_ip('x', fn() => ['8.8.8.8', '1.1.1.1']) === '8.8.8.8');

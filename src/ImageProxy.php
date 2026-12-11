@@ -22,27 +22,67 @@ function validate_url(string $url, array $allowedHosts): ?string
     if (strtolower($p['scheme']) !== 'https') return 'https 以外は許可していません';
     if (isset($p['user']) || isset($p['pass'])) return '認証情報付き URL は許可していません';
     if (isset($p['port']) && (int)$p['port'] !== 443) return '443 以外のポートは許可していません';
-    $host = strtolower(rtrim($p['host'], '.'));
+    // 末尾ドット付きホストは拒否する（curl の CURLOPT_RESOLVE と一致せず、ピン留めが外れて DNS を引き直すため）
+    if (str_ends_with($p['host'], '.')) return '末尾がドットのホスト名は許可していません';
+    $host = strtolower($p['host']);
     $allowed = array_map(fn($h) => strtolower((string)$h), $allowedHosts);
     if (!in_array($host, $allowed, true)) return "許可されていないホストです: {$host}";
     return null;
 }
 
-/** プライベート・予約済み（ループバック・リンクローカル・メタデータ等）を除いたアドレスか */
+/** 公開されていない IPv4 範囲（RFC 6890 の特殊用途アドレスなど） */
+const DENY_V4 = [
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+    '192.0.0.0/24', '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15',
+    '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4',
+];
+/** 公開されていない／経路が不明な IPv6 範囲 */
+const DENY_V6 = [
+    '::/128', '100::/64', '2001::/23', '2001:db8::/32', '64:ff9b:1::/48',
+    'fc00::/7', 'fe80::/10', 'fec0::/10', 'ff00::/8',
+];
+
+function ip_in_cidr(string $bin, string $cidr): bool
+{
+    [$net, $bits] = explode('/', $cidr);
+    $netBin = (string)inet_pton($net);
+    if (strlen($netBin) !== strlen($bin)) return false;
+    $bits = (int)$bits;
+    $bytes = intdiv($bits, 8);
+    if (substr($bin, 0, $bytes) !== substr($netBin, 0, $bytes)) return false;
+    $rest = $bits % 8;
+    if ($rest === 0) return true;
+    $mask = (0xFF << (8 - $rest)) & 0xFF;
+    return (ord($bin[$bytes]) & $mask) === (ord($netBin[$bytes]) & $mask);
+}
+
+/**
+ * IPv4 を埋め込んだ IPv6 から IPv4 部分を取り出す。
+ * IPv4 互換 (::/96)・IPv4 射影 (::ffff:0:0/96)・SIIT (::ffff:0:0:0/96)・NAT64 (64:ff9b::/96)・6to4 (2002::/16)
+ */
+function embedded_ipv4(string $bin16): ?string
+{
+    $zeros = fn(int $n) => str_repeat("\0", $n);
+    $p12 = substr($bin16, 0, 12);
+    if ($p12 === $zeros(12) || $p12 === $zeros(10) . "\xff\xff" || $p12 === $zeros(8) . "\xff\xff\0\0"
+        || $p12 === "\x00\x64\xff\x9b" . $zeros(8)) {
+        return substr($bin16, 12, 4);
+    }
+    if (substr($bin16, 0, 2) === "\x20\x02") return substr($bin16, 2, 4);
+    return null;
+}
+
+/** 公開アドレスか。PHP の FILTER_FLAG_NO_RES_RANGE だけでは IPv4 射影・CGNAT などを見逃すため、拒否リストで判定する */
 function is_public_ip(string $ip): bool
 {
     $bin = @inet_pton($ip);
     if ($bin === false) return false;
     if (strlen($bin) === 16) {
-        // IPv4 射影 (::ffff:0:0/96) と NAT64 (64:ff9b::/96) は埋め込まれた IPv4 で判定する。
-        // PHP の FILTER_FLAG_NO_RES_RANGE はこれらを公開扱いにするため。
-        $prefix = substr($bin, 0, 12);
-        if ($prefix === str_repeat("\0", 10) . "\xff\xff" || $prefix === "\x00\x64\xff\x9b" . str_repeat("\0", 8)) {
-            return is_public_ip((string)inet_ntop(substr($bin, 12)));
-        }
+        $v4 = embedded_ipv4($bin);
+        if ($v4 !== null) return is_public_ip((string)inet_ntop($v4));
+        foreach (DENY_V6 as $c) if (ip_in_cidr($bin, $c)) return false;
     } else {
-        // CGNAT 100.64.0.0/10 もフィルタを通ってしまうので明示的に拒否
-        if (ord($bin[0]) === 100 && (ord($bin[1]) & 0xC0) === 64) return false;
+        foreach (DENY_V4 as $c) if (ip_in_cidr($bin, $c)) return false;
     }
     return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
 }
@@ -80,10 +120,13 @@ function resolve_public_ip(string $host, ?callable $resolver = null): string
 /** リダイレクトは手動で追い、各ホップで URL と IP を再検証する */
 function fetch_image(string $url, array $config): string
 {
+    $deadline = microtime(true) + $config['timeout_sec']; // リダイレクト全体で共有する時間上限
     for ($hop = 0; $hop <= $config['max_redirects']; $hop++) {
+        $remainingMs = (int)(($deadline - microtime(true)) * 1000);
+        if ($remainingMs <= 0) throw new ProxyError(504, '時間切れです');
         $error = validate_url($url, $config['allowed_hosts']);
         if ($error !== null) throw new ProxyError(403, $error);
-        $host = strtolower(rtrim((string)parse_url($url, PHP_URL_HOST), '.'));
+        $host = strtolower((string)parse_url($url, PHP_URL_HOST));
         $ip = resolve_public_ip($host);
 
         $body = '';
@@ -93,8 +136,10 @@ function fetch_image(string $url, array $config): string
             CURLOPT_PROTOCOLS       => CURLPROTO_HTTPS,
             CURLOPT_FOLLOWLOCATION  => false,
             CURLOPT_RESOLVE         => ["{$host}:443:" . (str_contains($ip, ':') ? "[{$ip}]" : $ip)],
-            CURLOPT_CONNECTTIMEOUT  => $config['timeout_sec'],
-            CURLOPT_TIMEOUT         => $config['timeout_sec'],
+            CURLOPT_PROXY           => '', // 環境変数のプロキシを使わない（プロキシ側で名前解決されるとピン留めが無効になる）
+            CURLOPT_NOPROXY         => '*',
+            CURLOPT_CONNECTTIMEOUT_MS => $remainingMs,
+            CURLOPT_TIMEOUT_MS      => $remainingMs,
             CURLOPT_WRITEFUNCTION   => static function ($ch, string $chunk) use (&$body, &$tooLarge, $config): int {
                 if (strlen($body) + strlen($chunk) > $config['max_bytes']) {
                     $tooLarge = true;
@@ -107,7 +152,13 @@ function fetch_image(string $url, array $config): string
         $ok = curl_exec($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $next = (string)curl_getinfo($ch, CURLINFO_REDIRECT_URL);
+        $connectedIp = (string)curl_getinfo($ch, CURLINFO_PRIMARY_IP);
         curl_close($ch);
+
+        // ピン留めが本当に効いたかを確認する（二重の防御）
+        if ($connectedIp !== '' && @inet_pton($connectedIp) !== @inet_pton($ip)) {
+            throw new ProxyError(502, '接続先がピン留めした IP と一致しません');
+        }
 
         if ($tooLarge) throw new ProxyError(413, '画像が大きすぎます');
         if ($ok === false) throw new ProxyError(502, '取得に失敗しました');
